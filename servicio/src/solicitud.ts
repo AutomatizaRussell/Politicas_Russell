@@ -2,9 +2,10 @@
 // assertions (§4.6). Every failure is the same ErrorSolicitud: the cause goes to
 // the log, and the person only sees a generic page that never redirects.
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { decodeJwt, decodeProtectedHeader, importJWK, jwtVerify, type JWTPayload } from "jose";
 import type { Db } from "./db.ts";
-import { ALGORITMO } from "./recibo.ts";
+import { ALGORITMO, type DocumentoMostrado, type Firmante } from "./recibo.ts";
 import { obtenerLlaveActiva, obtenerProyecto, solicitudUsada, type Proyecto } from "./registro.ts";
 
 export class ErrorSolicitud extends Error {
@@ -39,7 +40,7 @@ async function verificarFirmaDeProyecto(
   token: string,
   audiencia: string,
   vidaMaximaS: number,
-): Promise<{ proyecto: Proyecto; claims: JWTPayload }> {
+): Promise<{ proyecto: Proyecto; kid: string; claims: JWTPayload }> {
   let iss: string | undefined;
   let kid: string | undefined;
   try {
@@ -74,11 +75,12 @@ async function verificarFirmaDeProyecto(
   if (claims.exp! - claims.iat! > vidaMaximaS) {
     throw new ErrorSolicitud("vida-excesiva", proyecto.id);
   }
-  return { proyecto, claims };
+  return { proyecto, kid, claims };
 }
 
 export interface SolicitudValida {
   proyecto: Proyecto;
+  kid: string;
   sujeto: string;
   nombre: string | null;
   regreso: string;
@@ -87,9 +89,9 @@ export interface SolicitudValida {
   expira: Date;
 }
 
-/** Validates an acceptance request; both GET and POST call this on the same token. */
+/** Validates the request in the link that opens the screen. Answering it is `verificarFormulario`. */
 export async function verificarSolicitud(db: Db, token: string, urlServicio: string): Promise<SolicitudValida> {
-  const { proyecto, claims } = await verificarFirmaDeProyecto(db, token, urlServicio, VIDA_MAXIMA_SOLICITUD_S);
+  const { proyecto, kid, claims } = await verificarFirmaDeProyecto(db, token, urlServicio, VIDA_MAXIMA_SOLICITUD_S);
   const { sub, regreso, state, jti, nombre } = claims;
 
   if (!esCorreoNormalizado(sub)) throw new ErrorSolicitud("sujeto-invalido", proyecto.id);
@@ -105,12 +107,64 @@ export async function verificarSolicitud(db: Db, token: string, urlServicio: str
 
   return {
     proyecto,
+    kid,
     sujeto: sub,
     nombre: typeof nombre === "string" ? nombre : null,
     regreso,
     state,
     jti,
     expira: new Date(claims.exp! * 1000),
+  };
+}
+
+/** Ties a form to the browser it was shown in, without putting its cookie in the page twice. */
+export function huellaNavegador(csrf: string): string {
+  return createHash("sha256").update(csrf, "utf8").digest("hex");
+}
+
+/**
+ * Validates an answer to an open screen (contract §4.3, step 5). Instead of the
+ * link's signature, which has expired by the time someone finishes reading, it
+ * checks the service's own signature on what it showed. Everything that can
+ * change meanwhile is read again: the project, its key, its return addresses
+ * and whether the request was already answered.
+ */
+export async function verificarFormulario(
+  db: Db,
+  firmante: Firmante,
+  token: string,
+  csrf: string,
+): Promise<{ solicitud: SolicitudValida; documentos: DocumentoMostrado[] }> {
+  let datos: Awaited<ReturnType<Firmante["leerFormulario"]>>;
+  try {
+    datos = await firmante.leerFormulario(token);
+  } catch {
+    throw new ErrorSolicitud("formulario-invalido");
+  }
+  const id = datos.proyecto;
+  if (!timingSafeEqual(Buffer.from(datos.navegador, "hex"), Buffer.from(huellaNavegador(csrf), "hex"))) {
+    throw new ErrorSolicitud("formulario-de-otro-navegador", id);
+  }
+  const proyecto = await obtenerProyecto(db, id);
+  if (!proyecto || !proyecto.activo) throw new ErrorSolicitud("proyecto-desconocido", id);
+  if (proyecto.clase !== "confidencial") throw new ErrorSolicitud("clase-no-disponible", id);
+  if (!(await obtenerLlaveActiva(db, id, datos.kid))) throw new ErrorSolicitud("llave-desconocida", id);
+  if (!proyecto.regresos.includes(datos.regreso)) throw new ErrorSolicitud("regreso-no-permitido", id);
+  if (await solicitudUsada(db, id, datos.jtiSolicitud)) throw new ErrorSolicitud("solicitud-usada", id);
+
+  return {
+    solicitud: {
+      proyecto,
+      kid: datos.kid,
+      sujeto: datos.sujeto,
+      nombre: datos.nombre,
+      regreso: datos.regreso,
+      state: datos.state,
+      jti: datos.jtiSolicitud,
+      // The used request is remembered for as long as a form of it could be sent.
+      expira: datos.expira,
+    },
+    documentos: datos.documentos,
   };
 }
 

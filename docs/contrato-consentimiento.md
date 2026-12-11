@@ -158,16 +158,17 @@ Lo que **no** hace: autenticar a las personas en nombre de los proyectos, ni dec
 1. El proyecto detecta que el sujeto no tiene una autorización vigente para todos sus `documentos`.
 2. Firma una **solicitud** (JWS ES256 con su llave privada) y redirige a `GET /aceptar?solicitud=<jws>`.
 3. El servicio valida la firma con la llave registrada, `aud`, `exp`, que `jti` no se haya usado y que `regreso` esté en `regresos`. Si algo falla, muestra un error y **no** redirige a ninguna parte.
-4. Muestra el aviso vigente, el enlace a la política vigente y una casilla sin marcar, con «Aceptar» y «No acepto». El formulario lleva protección CSRF.
-5. Registra el resultado y responde `303` a `regreso` con `?recibo=<jws>&state=<state>`.
+4. Muestra el aviso vigente, el enlace a la política vigente y una casilla sin marcar, con «Aceptar» y «No acepto». El formulario lleva protección CSRF y va firmado por el servicio para ese navegador y esas versiones.
+5. La persona puede responder durante **24 horas** en ese navegador, aunque el enlace del paso 2 ya haya vencido. Si entretanto cambió la versión vigente de un documento, la pantalla vuelve con el texto nuevo y no se registra nada.
+6. Registra el resultado y responde `303` a `regreso` con `?recibo=<jws>&state=<state>`.
 
 **Proyecto público**
 
 1. Redirige a `GET /aceptar?proyecto=<id>&regreso=<url>&state=<state>`.
 2. El servicio valida que `regreso` esté en `regresos`. La persona escribe su correo en la pantalla y, si el proyecto exige `codigo`, lo confirma con un código enviado a ese correo.
-3. Igual que los pasos 4 y 5 anteriores. El recibo declara `identidad: "declarada"` o `"verificada-por-codigo"`.
+3. Igual que los pasos 4 a 6 anteriores. El recibo declara `identidad: "declarada"` o `"verificada-por-codigo"`.
 
-**Solicitud** (confidencial): `iss` = id del proyecto · `aud` = URL del servicio · `sub` = correo normalizado (minúsculas, sin espacios) · `nombre` opcional · `regreso` · `state` (opaco, lo devuelve el servicio tal cual) · `jti` · `iat` · `exp` ≤ 5 minutos después de `iat`.
+**Solicitud** (confidencial): `iss` = id del proyecto · `aud` = URL del servicio · `sub` = correo normalizado (minúsculas, sin espacios) · `nombre` opcional · `regreso` · `state` (opaco, lo devuelve el servicio tal cual) · `jti` · `iat` · `exp` ≤ 5 minutos después de `iat`: limita cuánto tiempo el enlace abre la pantalla, no cuánto se tarda en leerla.
 
 ### 4.4 Rechazo
 
@@ -231,7 +232,7 @@ Cuando la entidad publica una versión nueva, el servicio la toma del manifiesto
 | `aceptacion` | Solo inserción: sujeto, proyecto, versiones y huellas mostradas, identidad, fecha, evidencia (agente de usuario reducido a navegador y sistema; **sin IP**) |
 | `rechazo` | Solo inserción, mismos campos |
 | `revocacion` | Solo inserción: sujeto, entidad, fecha, referencia de la solicitud, operador |
-| `solicitud_usada` | `jti` usados hasta su `exp` |
+| `solicitud_usada` | `jti` usados hasta que vence la pantalla que abrieron |
 | `aviso_revocacion` | Entregas de §4.7 y sus reintentos |
 
 ### 4.10 Seguridad

@@ -13,8 +13,16 @@ import type { FuenteManifiestos, Manifiesto } from "./manifiesto.ts";
 import { reducirAgente } from "./navegador.ts";
 import type { DocumentoMostrado, Firmante } from "./recibo.ts";
 import { eventosDe, registrarResultado, revocacionesDesde, SolicitudRepetida, type Proyecto } from "./registro.ts";
-import { ErrorSolicitud, esCorreoNormalizado, verificarAsercion, verificarSolicitud, type SolicitudValida } from "./solicitud.ts";
-import { ESTILOS, paginaAceptacion, paginaError, paginaNoDisponible } from "./vistas.ts";
+import {
+  ErrorSolicitud,
+  esCorreoNormalizado,
+  huellaNavegador,
+  verificarAsercion,
+  verificarFormulario,
+  verificarSolicitud,
+  type SolicitudValida,
+} from "./solicitud.ts";
+import { AVISO_CASILLA, AVISO_TEXTO_NUEVO, ESTILOS, paginaAceptacion, paginaError, paginaNoDisponible } from "./vistas.ts";
 
 export interface Dependencias {
   db: Db;
@@ -59,6 +67,11 @@ function documentosExigidos(proyecto: Proyecto, manifiesto: Manifiesto): Documen
     if (!vigente) throw new Error(`El manifiesto de ${proyecto.entidad} no publica ${tipo}`);
     return { tipo, version: vigente.version, sha256: vigente.sha256 };
   });
+}
+
+/** Whether two lists name the same versions of the same documents. */
+function mismosDocumentos(a: DocumentoMostrado[], b: DocumentoMostrado[]): boolean {
+  return a.length === b.length && a.every((d, i) => d.tipo === b[i]!.tipo && d.version === b[i]!.version && d.sha256 === b[i]!.sha256);
 }
 
 export function crearApp(deps: Dependencias) {
@@ -113,20 +126,34 @@ export function crearApp(deps: Dependencias) {
     return c.json(firmante.jwks());
   });
 
-  /** Renders the screen for a request already validated. */
+  /**
+   * Renders the screen for a request already validated. Each rendering signs its
+   * own form, over the documents it shows: an answer is tied to that text.
+   */
   async function responderPantalla(
     c: Context,
     solicitud: SolicitudValida,
-    token: string,
     csrf: string,
-    faltaCasilla: boolean,
+    aviso?: { texto: string; estado: 409 | 422 },
   ) {
     const { proyecto } = solicitud;
     const manifiesto = await manifiestos.manifiesto(proyecto.entidad);
-    documentosExigidos(proyecto, manifiesto);
-    const aviso = proyecto.documentos.includes("aviso-privacidad")
+    const documentos = documentosExigidos(proyecto, manifiesto);
+    const avisoHtml = proyecto.documentos.includes("aviso-privacidad")
       ? await manifiestos.fuente(manifiesto.vigentes["aviso-privacidad"]!)
       : null;
+
+    const formulario = await firmante.firmarFormulario({
+      proyecto: proyecto.id,
+      kid: solicitud.kid,
+      sujeto: solicitud.sujeto,
+      nombre: solicitud.nombre,
+      regreso: solicitud.regreso,
+      state: solicitud.state,
+      jtiSolicitud: solicitud.jti,
+      navegador: huellaNavegador(csrf),
+      documentos,
+    });
 
     c.header("Content-Security-Policy", politicaContenido(new URL(solicitud.regreso).origin));
     return c.html(
@@ -135,12 +162,12 @@ export function crearApp(deps: Dependencias) {
         nombreProyecto: proyecto.nombre,
         sujeto: solicitud.sujeto,
         documentos: proyecto.documentos,
-        avisoHtml: aviso,
-        solicitud: token,
+        avisoHtml,
+        formulario,
         csrf,
-        faltaCasilla,
+        error: aviso?.texto ?? null,
       }),
-      faltaCasilla ? 422 : 200,
+      aviso?.estado ?? 200,
     );
   }
 
@@ -162,32 +189,38 @@ export function crearApp(deps: Dependencias) {
     // does not invalidate the form of the first one.
     const csrf = getCookie(c, COOKIE_CSRF) ?? randomUUID();
     setCookie(c, COOKIE_CSRF, csrf, { httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
-    return responderPantalla(c, solicitud, token, csrf, false);
+    return responderPantalla(c, solicitud, csrf);
   });
 
   app.post("/aceptar", async (c) => {
     const cuerpo = await c.req.parseBody();
-    const token = cuerpo["solicitud"];
-    if (typeof token !== "string") throw new ErrorSolicitud("solicitud-ausente");
+    const token = cuerpo["formulario"];
+    if (typeof token !== "string") throw new ErrorSolicitud("formulario-ausente");
 
     const csrf = cuerpo["csrf"];
     if (typeof csrf !== "string" || csrf !== getCookie(c, COOKIE_CSRF)) {
       throw new ErrorSolicitud("csrf-invalido");
     }
 
-    // Re-validated in full: the form field is input like any other.
-    const solicitud = await verificarSolicitud(db, token, urlServicio);
+    // The form field is input like any other: nothing in it counts unless this
+    // service signed it for this browser.
+    const { solicitud, documentos: mostrados } = await verificarFormulario(db, firmante, token, csrf);
     verificarLimites(solicitud);
 
     const decision = cuerpo["decision"];
     if (decision !== "aceptar" && decision !== "rechazar") throw new ErrorSolicitud("decision-invalida", solicitud.proyecto.id);
     if (decision === "aceptar" && cuerpo["casilla"] !== "si") {
-      return responderPantalla(c, solicitud, token, csrf, true);
+      return responderPantalla(c, solicitud, csrf, { texto: AVISO_CASILLA, estado: 422 });
     }
 
     const { proyecto } = solicitud;
     const manifiesto = await manifiestos.manifiesto(proyecto.entidad);
     const documentos = documentosExigidos(proyecto, manifiesto);
+    // A screen stays open for hours, so the text in force may have changed since.
+    // Recording the new version would be evidence of something nobody read.
+    if (!mismosDocumentos(mostrados, documentos)) {
+      return responderPantalla(c, solicitud, csrf, { texto: AVISO_TEXTO_NUEVO, estado: 409 });
+    }
     // What is recorded must be what could be shown: this fails if the source of the
     // notice no longer matches its fingerprint.
     if (proyecto.documentos.includes("aviso-privacidad")) {

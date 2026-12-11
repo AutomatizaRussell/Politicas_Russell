@@ -62,15 +62,21 @@ function comoAntetitulo(nombreProyecto: string): string {
   return sinArticulo.charAt(0).toLocaleUpperCase("es") + sinArticulo.slice(1);
 }
 
+/** Why a submitted screen comes back instead of being recorded. */
+export const AVISO_CASILLA = "Para aceptar, marque la casilla. Si no autoriza, elija «No acepto».";
+export const AVISO_TEXTO_NUEVO = "El texto de la autorización cambió. Revise la versión vigente antes de responder.";
+
 export function paginaAceptacion(datos: {
   manifiesto: Manifiesto;
   nombreProyecto: string;
   sujeto: string;
   documentos: string[];
   avisoHtml: string | null;
-  solicitud: string;
+  /** The signed form (contract §4.3), not the link that opened the screen. */
+  formulario: string;
   csrf: string;
-  faltaCasilla: boolean;
+  /** Message over the actions, when the screen comes back. */
+  error: string | null;
 }): Pagina {
   const { entidad, vigentes } = datos.manifiesto;
 
@@ -95,14 +101,14 @@ export function paginaAceptacion(datos: {
       ? html`<div class="aviso" role="region" aria-label="Aviso de privacidad" tabindex="0">${raw(datos.avisoHtml)}</div>`
       : ""}
     <form method="post" action="/aceptar">
-      <input type="hidden" name="solicitud" value="${datos.solicitud}">
+      <input type="hidden" name="formulario" value="${datos.formulario}">
       <input type="hidden" name="csrf" value="${datos.csrf}">
       <label class="casilla">
         <input type="checkbox" name="casilla" value="si">
         <span>Autorizo a ${entidad.razonSocial} a tratar mis datos personales conforme ${referencias}.</span>
       </label>
-      ${datos.faltaCasilla
-        ? html`<p class="error" role="alert">Para aceptar, marque la casilla. Si no autoriza, elija «No acepto».</p>`
+      ${datos.error
+        ? html`<p class="error" role="alert">${datos.error}</p>`
         : ""}
       <div class="acciones">
         <button type="submit" name="decision" value="aceptar" class="primaria">Aceptar</button>

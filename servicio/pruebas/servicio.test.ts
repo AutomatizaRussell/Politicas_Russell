@@ -79,6 +79,8 @@ interface Montaje {
   jwks: { keys: JWK[] };
   sitio: { gct: Manifiesto; glt: Manifiesto; fuentes: Map<string, string> };
   publicar(version: number): void;
+  /** Moves the clock of the open screens forward. */
+  esperar(horas: number): void;
 }
 
 async function montar(): Promise<Montaje> {
@@ -120,7 +122,12 @@ async function montar(): Promise<Montaje> {
 
   // Time moves only when a test publishes a version, to expire the manifest cache.
   let reloj = 0;
-  const firmante = await crearFirmante({ llavePrivada: await generarLlave("recibos-1"), urlServicio: URL_SERVICIO });
+  let espera = 0;
+  const firmante = await crearFirmante({
+    llavePrivada: await generarLlave("recibos-1"),
+    urlServicio: URL_SERVICIO,
+    ahora: () => Date.now() + espera,
+  });
   const app = crearApp({
     db,
     firmante,
@@ -142,6 +149,9 @@ async function montar(): Promise<Montaje> {
     sitioCaido,
     jwks: firmante.jwks(),
     sitio,
+    esperar(horas) {
+      espera += horas * 60 * 60 * 1000;
+    },
     publicar(version) {
       sitio.gct = manifiestoDe("gct", version);
       indexar();
@@ -178,7 +188,22 @@ function firmarAsercion(m: Montaje, a: Ajustes = {}): Promise<string> {
 
 const abrir = (m: Montaje, token: string) => m.app.request(`/aceptar?solicitud=${encodeURIComponent(token)}`);
 
-function enviar(m: Montaje, token: string, campos: Record<string, string>, csrf: string | null = "c1") {
+/** Opens the screen as the browser holding that CSRF cookie and returns its signed form. */
+async function formularioDe(m: Montaje, token: string, csrf = "c1"): Promise<string | Response> {
+  const respuesta = await m.app.request(`/aceptar?solicitud=${encodeURIComponent(token)}`, {
+    headers: { Cookie: `__Host-csrf=${csrf}` },
+  });
+  if (respuesta.status !== 200) return respuesta;
+  return /name="formulario" value="([^"]+)"/.exec(await respuesta.text())![1]!;
+}
+
+/** Opens the screen of a request and answers it; a screen that does not open is the answer. */
+async function enviar(m: Montaje, token: string, campos: Record<string, string>, csrf: string | null = "c1") {
+  const formulario = await formularioDe(m, token);
+  return typeof formulario === "string" ? responder(m, formulario, campos, csrf) : formulario;
+}
+
+function responder(m: Montaje, formulario: string, campos: Record<string, string>, csrf: string | null = "c1", campoCsrf = "c1") {
   return m.app.request("/aceptar", {
     method: "POST",
     headers: {
@@ -186,7 +211,7 @@ function enviar(m: Montaje, token: string, campos: Record<string, string>, csrf:
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/537.36",
       ...(csrf ? { Cookie: `__Host-csrf=${csrf}` } : {}),
     },
-    body: new URLSearchParams({ solicitud: token, csrf: "c1", ...campos }),
+    body: new URLSearchParams({ formulario, csrf: campoCsrf, ...campos }),
   });
 }
 
@@ -340,6 +365,72 @@ describe("servicio de consentimiento", () => {
     assert.equal((await enviar(m, token, { decision: "aceptar", casilla: "si" })).status, 400);
     assert.equal((await abrir(m, token)).status, 400);
     assert.equal(await contar(m, "aceptacion"), 1);
+  });
+
+  it("una pantalla abierta admite respuesta durante 24 horas, no más", async () => {
+    const primero = (await formularioDe(m, await firmarSolicitud(m))) as string;
+    m.esperar(23);
+    assert.equal((await responder(m, primero, { decision: "aceptar", casilla: "si" })).status, 303);
+
+    const segundo = (await formularioDe(m, await firmarSolicitud(m))) as string;
+    m.esperar(25);
+    const respuesta = await responder(m, segundo, { decision: "aceptar", casilla: "si" });
+    assert.equal(respuesta.status, 400);
+    assert.equal(respuesta.headers.get("Location"), null);
+    assert.equal(await contar(m, "aceptacion"), 1);
+  });
+
+  it("la pantalla no lleva el enlace que la abrió", async () => {
+    const token = await firmarSolicitud(m);
+    const pagina = await (await abrir(m, token)).text();
+    assert.ok(!pagina.includes(token));
+  });
+
+  it("solo admite la respuesta del navegador que abrió la pantalla", async () => {
+    const formulario = (await formularioDe(m, await firmarSolicitud(m), "c1")) as string;
+    // Another browser, with a CSRF cookie and field of its own that do match.
+    const respuesta = await responder(m, formulario, { decision: "aceptar", casilla: "si" }, "c2", "c2");
+    assert.equal(respuesta.status, 400);
+    assert.equal(respuesta.headers.get("Location"), null);
+    assert.equal(await contar(m, "aceptacion"), 0);
+  });
+
+  it("no admite como formulario el enlace ni un recibo del propio servicio", async () => {
+    const enlace = await firmarSolicitud(m);
+    const { destino } = await reciboDe(m, await aceptar(m));
+    for (const token of [enlace, destino.searchParams.get("recibo")!, "basura"]) {
+      assert.equal((await responder(m, token, { decision: "aceptar", casilla: "si" })).status, 400);
+    }
+    assert.equal(await contar(m, "aceptacion"), 1);
+  });
+
+  it("no admite responder dos veces la misma pantalla", async () => {
+    const formulario = (await formularioDe(m, await firmarSolicitud(m))) as string;
+    assert.equal((await responder(m, formulario, { decision: "aceptar", casilla: "si" })).status, 303);
+    assert.equal((await responder(m, formulario, { decision: "rechazar" })).status, 400);
+    assert.equal(await contar(m, "rechazo"), 0);
+  });
+
+  it("retirar la llave del proyecto cierra las pantallas abiertas", async () => {
+    const formulario = (await formularioDe(m, await firmarSolicitud(m))) as string;
+    await retirarLlave(m.db, "app-gct", "k1");
+    assert.equal((await responder(m, formulario, { decision: "aceptar", casilla: "si" })).status, 400);
+    assert.equal(await contar(m, "aceptacion"), 0);
+  });
+
+  it("vuelve a mostrar la pantalla si el texto cambió mientras se leía", async () => {
+    const formulario = (await formularioDe(m, await firmarSolicitud(m))) as string;
+    m.publicar(3);
+    const respuesta = await responder(m, formulario, { decision: "aceptar", casilla: "si" });
+    assert.equal(respuesta.status, 409);
+    const pagina = await respuesta.text();
+    assert.ok(pagina.includes("cambió"));
+    assert.ok(pagina.includes("https://gct.example.org/v/politica-tratamiento/3/"));
+    assert.equal(await contar(m, "aceptacion"), 0);
+
+    const nuevo = /name="formulario" value="([^"]+)"/.exec(pagina)![1]!;
+    const { payload } = await reciboDe(m, await responder(m, nuevo, { decision: "aceptar", casilla: "si" }));
+    assert.deepEqual((payload["documentos"] as { version: number }[]).map((d) => d.version), [3, 3]);
   });
 
   it("registra el rechazo con su recibo y sin autorizar nada", async () => {
